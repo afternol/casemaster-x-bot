@@ -19,6 +19,9 @@ from config import (
 )
 from text_rules import add_utm, check_text, twitter_weight
 
+# 投稿内容ではなく X 側の事情による失敗（行を failed にせず再試行する）
+RETRYABLE_STATUS = {402, 429}
+
 
 def _get_client():
     import tweepy
@@ -48,7 +51,7 @@ def _mark_stale(sb, now: datetime, dry_run: bool) -> None:
     cutoff = (now - timedelta(hours=STALE_AFTER_HOURS)).isoformat()
     stale = (
         sb.table("x_post_queue")
-        .select("id,scheduled_at,content_type")
+        .select("id,scheduled_at,content_type,error")
         .eq("status", "pending")
         .lt("scheduled_at", cutoff)
         .execute()
@@ -60,7 +63,9 @@ def _mark_stale(sb, now: datetime, dry_run: bool) -> None:
             continue
         sb.table("x_post_queue").update({
             "status": "failed",
-            "error": f"[stale] 予定時刻から{STALE_AFTER_HOURS}時間以上経過したため投稿せずスキップ",
+            # 再試行中だった場合は最後の失敗理由（402 など）を残す
+            "error": (f"[stale] 予定時刻から{STALE_AFTER_HOURS}時間以上経過したため投稿せずスキップ"
+                      + (f" / 最後の失敗: {row['error']}" if row.get("error") else ""))[:2000],
         }).eq("id", row["id"]).eq("status", "pending").execute()
 
 
@@ -128,7 +133,16 @@ def run_poster(dry_run: bool = False) -> int:
     except Exception as e:
         msg = _describe_error(e)
         print(f"[poster] [失敗] {msg}")
-        sb.table("x_post_queue").update({"status": "failed", "error": msg[:2000]}).eq("id", row_id).execute()
+        code = getattr(getattr(e, "response", None), "status_code", None)
+        if code in RETRYABLE_STATUS or (isinstance(code, int) and code >= 500):
+            # クレジット切れ（402）・レート制限（429）・X側障害（5xx）は文面の問題ではない。
+            # pending のまま残し、同じ晩の再試行（20〜23時）で投稿できるようにする。
+            # failed にすると scheduler が同じ枠を作り直して重複生成になる（2026-11-30 の実例）。
+            # 期限（STALE_AFTER_HOURS）を過ぎたら _mark_stale が failed にする。
+            sb.table("x_post_queue").update({"error": f"[retry] {msg}"[:2000]}).eq("id", row_id).execute()
+            print(f"[poster] status={code} は一時的な失敗として pending のまま残しました")
+        else:
+            sb.table("x_post_queue").update({"status": "failed", "error": msg[:2000]}).eq("id", row_id).execute()
         return 1
 
     print(f"[poster] [完了] tweet_id={tweet_id}")
